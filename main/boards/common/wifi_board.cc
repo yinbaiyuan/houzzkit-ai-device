@@ -5,6 +5,7 @@
 #include "system_info.h"
 #include "settings.h"
 #include "assets/lang_config.h"
+#include "houzzkit_ble_identity.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -25,6 +26,7 @@ static const char *TAG = "WifiBoard";
 
 // Connection timeout in seconds
 static constexpr int CONNECT_TIMEOUT_SEC = 60;
+static constexpr char kBleProvisioningHintPrefix[] = "Use miniapp to search ";
 
 WifiBoard::WifiBoard() {
     // Create connection timeout timer
@@ -160,6 +162,15 @@ void WifiBoard::StartWifiConfigMode() {
     in_config_mode_ = true;
     // Transition to wifi configuring state
     Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
+#if CONFIG_USE_HOUZZKIT_BLE_WIFI_PROVISIONING && !CONFIG_USE_HOTSPOT_WIFI_PROVISIONING && !CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
+    // Pure Houzzkit BLE mode does not go through WifiManager config AP callbacks,
+    // so emit the config-mode event here to start the BLE provisioning service.
+    OnNetworkEvent(NetworkEvent::WifiConfigModeEnter);
+    std::string hint = std::string(kBleProvisioningHintPrefix) +
+                       HouzzkitBleIdentity::GetProvisioningDeviceName();
+    Application::GetInstance().Alert(Lang::Strings::WIFI_CONFIG_MODE, hint.c_str(), "gear",
+                                     Lang::Sounds::OGG_WIFICONFIG);
+#endif
 #ifdef CONFIG_USE_HOTSPOT_WIFI_PROVISIONING
     auto& wifi_manager = WifiManager::GetInstance();
 
@@ -202,16 +213,36 @@ void WifiBoard::EnterWifiConfigMode() {
 
     auto& app = Application::GetInstance();
     auto state = app.GetDeviceState();
+    bool needs_protocol_reset =
+        state == kDeviceStateSpeaking || state == kDeviceStateListening || state == kDeviceStateIdle;
 
-    if (state == kDeviceStateSpeaking || state == kDeviceStateListening || state == kDeviceStateIdle) {
+    if (needs_protocol_reset) {
         // Reset protocol (close audio channel, reset protocol)
         Application::GetInstance().ResetProtocol();
+    }
 
-        xTaskCreate([](void* arg) {
+    if (state != kDeviceStateStarting && state != kDeviceStateWifiConfiguring &&
+        !needs_protocol_reset) {
+        ESP_LOGE(TAG,
+                 "EnterWifiConfigMode called but device state does not allow provisioning, "
+                 "device state: %d",
+                 state);
+        return;
+    }
+
+    // Button callbacks run on the esp_timer task, so all heavy work must be moved to a
+    // normal FreeRTOS task to avoid starving the timer task watchdog.
+    xTaskCreate(
+        [](void* arg) {
             auto* board = static_cast<WifiBoard*>(arg);
+            auto& app = Application::GetInstance();
+            auto state = app.GetDeviceState();
 
-            // Wait for 1 second to allow speaking to finish gracefully
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            if (state == kDeviceStateSpeaking || state == kDeviceStateListening ||
+                state == kDeviceStateIdle) {
+                // Wait for 1 second to allow speaking to finish gracefully
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
 
             // Stop any ongoing connection attempt
             esp_timer_stop(board->connect_timer_);
@@ -221,24 +252,12 @@ void WifiBoard::EnterWifiConfigMode() {
             board->StartWifiConfigMode();
 
             vTaskDelete(NULL);
-        }, "wifi_cfg_delay", 4096, this, 2, NULL);
-        return;
-    }
-
-    if (state != kDeviceStateStarting) {
-        ESP_LOGE(TAG, "EnterWifiConfigMode called but device state is not starting or speaking, device state: %d", state);
-        return;
-    }
-
-    // Stop any ongoing connection attempt
-    esp_timer_stop(connect_timer_);
-    WifiManager::GetInstance().StopStation();
-
-    StartWifiConfigMode();
+        },
+        "wifi_cfg_delay", 4096, this, 2, NULL);
 }
 
 bool WifiBoard::IsInWifiConfigMode() const {
-    return WifiManager::GetInstance().IsConfigMode();
+    return in_config_mode_ || WifiManager::GetInstance().IsConfigMode();
 }
 
 NetworkInterface* WifiBoard::GetNetwork() {
@@ -249,7 +268,7 @@ NetworkInterface* WifiBoard::GetNetwork() {
 const char* WifiBoard::GetNetworkStateIcon() {
     auto& wifi = WifiManager::GetInstance();
 
-    if (wifi.IsConfigMode()) {
+    if (IsInWifiConfigMode()) {
         return FONT_AWESOME_WIFI;
     }
     if (!wifi.IsConnected()) {
@@ -270,7 +289,7 @@ std::string WifiBoard::GetBoardJson() {
     std::string json = R"({"type":")" + std::string(BOARD_TYPE) + R"(",)";
     json += R"("name":")" + std::string(BOARD_NAME) + R"(",)";
 
-    if (!wifi.IsConfigMode()) {
+    if (!IsInWifiConfigMode()) {
         json += R"("ssid":")" + wifi.GetSsid() + R"(",)";
         json += R"("rssi":)" + std::to_string(wifi.GetRssi()) + R"(,)";
         json += R"("channel":)" + std::to_string(wifi.GetChannel()) + R"(,)";

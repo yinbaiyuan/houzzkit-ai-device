@@ -39,7 +39,7 @@ set(SOURCES "audio/audio_codec.cc"
             "main.cc"
             )
 
-set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols")
+set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols" "ble" "provisioning")
 
 # Add board common files
 list(APPEND SOURCES
@@ -754,6 +754,18 @@ endif()
 # Auto Select Additional Sources
 if (CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING)
     list(APPEND SOURCES "boards/common/blufi.cpp")
+endif ()
+if (CONFIG_USE_HOUZZKIT_BLE_WIFI_PROVISIONING OR CONFIG_USE_MINIAPP_SERVER_BOOTSTRAP)
+    list(APPEND SOURCES
+        "ble/houzzkit_ble_identity.cc"
+        "ble/houzzkit_ble_device_settings.cc"
+        "ble/houzzkit_proto_parse.cc"
+        "ble/houzzkit_ble_provisioning_service.cc"
+        "ble/houzzkit_ble_provisioning_coordinator.cc"
+        "provisioning/miniapp_server_profile_store.cc"
+        "provisioning/miniapp_server_profile_resolver.cc"
+        "provisioning/miniapp_bootstrap_gate.cc"
+    )
 endif ()
 # Select language directory according to Kconfig
 if(CONFIG_LANGUAGE_ZH_CN)

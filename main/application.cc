@@ -9,15 +9,26 @@
 #include "mcp_server.h"
 #include "assets.h"
 #include "settings.h"
+#include "miniapp_bootstrap_gate.h"
+#include "miniapp_server_profile_resolver.h"
+#include "miniapp_server_profile_store.h"
+#include "houzzkit_ble_provisioning_coordinator.h"
 
 #include <cstring>
 #include <esp_log.h>
 #include <cJSON.h>
+#include <esp_app_desc.h>
 #include <driver/gpio.h>
 #include <arpa/inet.h>
 #include <font_awesome.h>
 
 #define TAG "Application"
+
+namespace {
+
+constexpr char kMiniappServerSetupPrompt[] = "Please use the miniapp to finish server setup";
+
+}  // namespace
 
 
 Application::Application() {
@@ -98,8 +109,22 @@ void Application::Initialize() {
     mcp_server.AddCommonTools();
     mcp_server.AddUserOnlyTools();
 
+#if CONFIG_USE_HOUZZKIT_BLE_WIFI_PROVISIONING
+    if (ble_provisioning_coordinator_ == nullptr) {
+        ble_provisioning_coordinator_ = std::make_unique<HouzzkitBleProvisioningCoordinator>();
+        ble_provisioning_coordinator_->SetProfileReadyCallback([this]() {
+            xEventGroupSetBits(event_group_, MAIN_EVENT_MINIAPP_PROFILE_READY);
+        });
+    }
+#endif
+
     // Set network event callback for UI updates and network state handling
     board.SetNetworkEventCallback([this](NetworkEvent event, const std::string& data) {
+#if CONFIG_USE_HOUZZKIT_BLE_WIFI_PROVISIONING
+        if (ble_provisioning_coordinator_ != nullptr) {
+            ble_provisioning_coordinator_->HandleNetworkEvent(event, data);
+        }
+#endif
         auto display = Board::GetInstance().GetDisplay();
         
         switch (event) {
@@ -179,7 +204,8 @@ void Application::Run() {
         MAIN_EVENT_START_LISTENING |
         MAIN_EVENT_STOP_LISTENING |
         MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED;
+        MAIN_EVENT_STATE_CHANGED |
+        MAIN_EVENT_MINIAPP_PROFILE_READY;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -199,6 +225,10 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_ACTIVATION_DONE) {
             HandleActivationDoneEvent();
+        }
+
+        if (bits & MAIN_EVENT_MINIAPP_PROFILE_READY) {
+            HandleMiniappProfileReadyEvent();
         }
 
         if (bits & MAIN_EVENT_STATE_CHANGED) {
@@ -262,20 +292,18 @@ void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
     auto state = GetDeviceState();
 
-    if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
-        // Network is ready, start activation
-        SetDeviceState(kDeviceStateActivating);
-        if (activation_task_handle_ != nullptr) {
-            ESP_LOGW(TAG, "Activation task already running");
-            return;
-        }
+    bool should_start = false;
+#if CONFIG_USE_MINIAPP_SERVER_BOOTSTRAP
+    should_start =
+        (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring ||
+         state == kDeviceStateIdle) &&
+        protocol_ == nullptr;
+#else
+    should_start = (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring);
+#endif
 
-        xTaskCreate([](void* arg) {
-            Application* app = static_cast<Application*>(arg);
-            app->ActivationTask();
-            app->activation_task_handle_ = nullptr;
-            vTaskDelete(NULL);
-        }, "activation", 4096 * 2, this, 2, &activation_task_handle_);
+    if (should_start) {
+        StartActivationOrBootstrapTask();
     }
 
     // Update the status bar immediately to show the network state
@@ -296,16 +324,39 @@ void Application::HandleNetworkDisconnectedEvent() {
     display->UpdateStatusBar(true);
 }
 
+void Application::StartActivationOrBootstrapTask() {
+    if (activation_task_handle_ != nullptr) {
+        ESP_LOGW(TAG, "Activation/bootstrap task already running");
+        return;
+    }
+
+    SetDeviceState(kDeviceStateActivating);
+    xTaskCreate(
+        [](void* arg) {
+            Application* app = static_cast<Application*>(arg);
+#if CONFIG_USE_MINIAPP_SERVER_BOOTSTRAP
+            app->MiniappBootstrapTask();
+#else
+            app->ActivationTask();
+#endif
+            app->activation_task_handle_ = nullptr;
+            vTaskDelete(NULL);
+        },
+        "activation", 4096 * 2, this, 2, &activation_task_handle_);
+}
+
 void Application::HandleActivationDoneEvent() {
     ESP_LOGI(TAG, "Activation done");
 
     SystemInfo::PrintHeapStats();
     SetDeviceState(kDeviceStateIdle);
 
-    has_server_time_ = ota_->HasServerTime();
+    has_server_time_ = ota_ != nullptr && ota_->HasServerTime();
 
     auto display = Board::GetInstance().GetDisplay();
-    std::string message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
+    std::string current_version =
+        ota_ != nullptr ? ota_->GetCurrentVersion() : esp_app_get_description()->version;
+    std::string message = std::string(Lang::Strings::VERSION) + current_version;
     display->ShowNotification(message.c_str());
     display->SetChatMessage("system", "");
 
@@ -318,6 +369,14 @@ void Application::HandleActivationDoneEvent() {
         // Play the success sound to indicate the device is ready
         audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
     });
+}
+
+void Application::HandleMiniappProfileReadyEvent() {
+#if CONFIG_USE_MINIAPP_SERVER_BOOTSTRAP
+    if (protocol_ == nullptr && GetDeviceState() == kDeviceStateIdle) {
+        StartActivationOrBootstrapTask();
+    }
+#endif
 }
 
 void Application::ActivationTask() {
@@ -335,6 +394,39 @@ void Application::ActivationTask() {
 
     // Signal completion to main loop
     xEventGroupSetBits(event_group_, MAIN_EVENT_ACTIVATION_DONE);
+}
+
+void Application::MiniappBootstrapTask() {
+#if CONFIG_USE_MINIAPP_SERVER_BOOTSTRAP
+    MiniappBootstrapGate bootstrap_gate(
+#if CONFIG_USE_HOUZZKIT_BLE_WIFI_PROVISIONING
+        ble_provisioning_coordinator_.get()
+#else
+        nullptr
+#endif
+    );
+    MiniappServerProfile profile;
+    if (!bootstrap_gate.WaitForProfile(&profile,
+                                       CONFIG_HOUZZKIT_BLE_PROVISIONING_DEFER_ACTIVATION_MS)) {
+        auto display = Board::GetInstance().GetDisplay();
+        Alert(Lang::Strings::WIFI_CONFIG_MODE, kMiniappServerSetupPrompt, "gear",
+              Lang::Sounds::OGG_EXCLAMATION);
+        display->SetChatMessage("system", kMiniappServerSetupPrompt);
+        SetDeviceState(kDeviceStateIdle);
+        return;
+    }
+
+    MiniappServerProfileResolver resolver;
+    if (!resolver.Apply(profile)) {
+        Alert(Lang::Strings::ERROR, kMiniappServerSetupPrompt, "triangle_exclamation",
+              Lang::Sounds::OGG_EXCLAMATION);
+        SetDeviceState(kDeviceStateIdle);
+        return;
+    }
+
+    InitializeProtocolFromMiniappProfile();
+    xEventGroupSetBits(event_group_, MAIN_EVENT_ACTIVATION_DONE);
+#endif
 }
 
 void Application::CheckAssetsVersion() {
@@ -471,20 +563,27 @@ void Application::CheckNewVersion() {
 }
 
 void Application::InitializeProtocol() {
+    if (ota_->HasMqttConfig()) {
+        ConfigureAndStartProtocol(std::make_unique<MqttProtocol>());
+    } else if (ota_->HasWebsocketConfig()) {
+        ConfigureAndStartProtocol(std::make_unique<WebsocketProtocol>());
+    } else {
+        ESP_LOGW(TAG, "No protocol specified in the OTA config, using MQTT");
+        ConfigureAndStartProtocol(std::make_unique<MqttProtocol>());
+    }
+}
+
+void Application::InitializeProtocolFromMiniappProfile() {
+    ConfigureAndStartProtocol(std::make_unique<MqttProtocol>());
+}
+
+void Application::ConfigureAndStartProtocol(std::unique_ptr<Protocol> protocol) {
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
     auto codec = board.GetAudioCodec();
 
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
-
-    if (ota_->HasMqttConfig()) {
-        protocol_ = std::make_unique<MqttProtocol>();
-    } else if (ota_->HasWebsocketConfig()) {
-        protocol_ = std::make_unique<WebsocketProtocol>();
-    } else {
-        ESP_LOGW(TAG, "No protocol specified in the OTA config, using MQTT");
-        protocol_ = std::make_unique<MqttProtocol>();
-    }
+    protocol_ = std::move(protocol);
 
     protocol_->OnConnected([this]() {
         DismissAlert();
@@ -964,7 +1063,8 @@ void Application::Reboot() {
     esp_restart();
 }
 
-bool Application::UpgradeFirmware(const std::string& url, const std::string& version) {
+bool Application::UpgradeFirmware(const std::string& url, const std::string& version,
+                                  std::function<void(int progress, size_t speed)> progress_callback) {
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
 
@@ -990,12 +1090,16 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     audio_service_.Stop();
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-    bool upgrade_success = Ota::Upgrade(upgrade_url, [this, display](int progress, size_t speed) {
+    bool upgrade_success = Ota::Upgrade(upgrade_url, [this, display, progress_callback](int progress,
+                                                                                         size_t speed) {
         char buffer[32];
         snprintf(buffer, sizeof(buffer), "%d%% %uKB/s", progress, speed / 1024);
         Schedule([display, message = std::string(buffer)]() {
             display->SetChatMessage("system", message.c_str());
         });
+        if (progress_callback) {
+            progress_callback(progress, speed);
+        }
     });
 
     if (!upgrade_success) {

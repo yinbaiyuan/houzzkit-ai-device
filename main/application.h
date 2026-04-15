@@ -10,6 +10,7 @@
 #include <mutex>
 #include <deque>
 #include <memory>
+#include <functional>
 
 #include "protocol.h"
 #include "ota.h"
@@ -31,6 +32,7 @@
 #define MAIN_EVENT_START_LISTENING      (1 << 10)
 #define MAIN_EVENT_STOP_LISTENING       (1 << 11)
 #define MAIN_EVENT_STATE_CHANGED        (1 << 12)
+#define MAIN_EVENT_MINIAPP_PROFILE_READY (1 << 13)
 
 
 enum AecMode {
@@ -105,7 +107,9 @@ public:
 
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
-    bool UpgradeFirmware(const std::string& url, const std::string& version = "");
+    bool UpgradeFirmware(
+        const std::string& url, const std::string& version = "",
+        std::function<void(int progress, size_t speed)> progress_callback = {});
     bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);
     void SetAecMode(AecMode mode);
@@ -135,6 +139,9 @@ private:
     std::string last_error_message_;
     AudioService audio_service_;
     std::unique_ptr<Ota> ota_;
+#if CONFIG_USE_HOUZZKIT_BLE_WIFI_PROVISIONING
+    std::unique_ptr<class HouzzkitBleProvisioningCoordinator> ble_provisioning_coordinator_;
+#endif
 
     bool has_server_time_ = false;
     bool aborted_ = false;
@@ -152,17 +159,22 @@ private:
     void HandleNetworkConnectedEvent();
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();
+    void HandleMiniappProfileReadyEvent();
     void HandleWakeWordDetectedEvent();
     void ContinueOpenAudioChannel(ListeningMode mode);
     void ContinueWakeWordInvoke(const std::string& wake_word);
 
     // Activation task (runs in background)
     void ActivationTask();
+    void MiniappBootstrapTask();
 
     // Helper methods
     void CheckAssetsVersion();
     void CheckNewVersion();
     void InitializeProtocol();
+    void InitializeProtocolFromMiniappProfile();
+    void ConfigureAndStartProtocol(std::unique_ptr<Protocol> protocol);
+    void StartActivationOrBootstrapTask();
     void ShowActivationCode(const std::string& code, const std::string& message);
     void SetListeningMode(ListeningMode mode);
     ListeningMode GetDefaultListeningMode() const;

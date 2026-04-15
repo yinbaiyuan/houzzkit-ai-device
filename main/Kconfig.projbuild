@@ -793,7 +793,32 @@ menu "WiFi Configuration Method"
         select BT_BLE_42_FEATURES_SUPPORTED
         select BT_BLE_BLUFI_ENABLE
         select MBEDTLS_DHM_C
+
+    config USE_HOUZZKIT_BLE_WIFI_PROVISIONING
+        bool "Houzzkit BLE"
+        depends on IDF_TARGET_ESP32S3
+        depends on !USE_ESP_BLUFI_WIFI_PROVISIONING
+        help
+            Use the legacy Houzzkit miniapp BLE protocol to transmit WiFi and MQTT configuration.
+        select BT_ENABLED
 endmenu
+
+config USE_MINIAPP_SERVER_BOOTSTRAP
+    bool "Use Miniapp MQTT Bootstrap"
+    depends on USE_HOUZZKIT_BLE_WIFI_PROVISIONING
+    default y
+    help
+        Skip startup asset and OTA server bootstrap logic and initialize MQTT only from
+        the miniapp-provided server profile.
+
+config HOUZZKIT_BLE_PROVISIONING_DEFER_ACTIVATION_MS
+    int "Miniapp MQTT profile wait timeout (ms)"
+    depends on USE_MINIAPP_SERVER_BOOTSTRAP
+    default 30000
+    range 1000 120000
+    help
+        Maximum time to wait for the miniapp to send MQTT server settings after WiFi
+        becomes available during a BLE provisioning session.
 
 config AUDIO_DEBUG_UDP_SERVER
     string "Audio Debug UDP Server Address"
